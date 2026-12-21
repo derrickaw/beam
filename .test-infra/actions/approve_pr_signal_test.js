@@ -87,6 +87,7 @@ function makeApproveGithub({
     rest: {
       actions: {
         listWorkflowRuns: 'listWorkflowRuns',
+        listWorkflowRunsForRepo: 'listWorkflowRunsForRepo',
         approveWorkflowRun: async ({ run_id }) => {
           approvedIds.push(run_id);
         },
@@ -107,7 +108,7 @@ function makeApproveGithub({
       if (onPaginate) {
         onPaginate(endpoint, params);
       }
-      if (endpoint === 'listWorkflowRuns') {
+      if (endpoint === 'listWorkflowRuns' || endpoint === 'listWorkflowRunsForRepo') {
         return runs;
       }
       if (endpoint === 'pulls.list') {
@@ -473,4 +474,47 @@ test('approvePrSignal: skips non-pr_signal workflows, closed/superseded PRs, sam
     assert.deepEqual(res, { approved: [], skipped: [9041, 9042, 9043] });
     assert.equal(core.warnings.length, 1);
   });
+});
+
+test('approveTrustedRuns: approves safe trusted-contributor runs and skips ineligible/protected ones', async () => {
+  const real = approvePrSignal.readTrustedContributors(path.resolve(__dirname, '../../.github/REVIEWERS.yml'));
+  assert.ok(real.size > 0);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'reviewers-'));
+  const reviewersPath = path.join(dir, 'REVIEWERS.yml');
+  fs.writeFileSync(reviewersPath, 'trustedContributors:\n  - Alice # comment\n  - x[bot]\nother:\n  - Eve\n');
+  const pr = (o = {}) => ({
+    number: 1, draft: false, user: { login: 'Alice', type: 'User' }, base: { ref: 'master' },
+    head: { sha: SHA_1, ref: 'fix', repo: { full_name: 'Alice/beam-fork', owner: { login: 'Alice', type: 'User' } } },
+    ...o,
+  });
+  const run = (o = {}) => ({
+    id: 1, path: '.github/workflows/ci.yml', event: 'pull_request', conclusion: 'action_required',
+    head_sha: SHA_1, head_branch: 'fix', head_repository: { full_name: 'Alice/beam-fork' },
+    actor: { login: 'Alice', type: 'User' }, triggering_actor: { login: 'Alice', type: 'User' },
+    ...o,
+  });
+  try {
+    const approvedIds = [];
+    const res = await approvePrSignal.approveTrustedRuns({
+      github: makeApproveGithub({
+        approvedIds,
+        pulls: [pr({ draft: true }), pr({ base: { ref: 'release-2.80' } }), pr({ user: { login: 'Eve', type: 'User' } }),
+          pr({ head: { sha: SHA_1, ref: 'fix', repo: { full_name: 'Eve/beam', owner: { login: 'Eve', type: 'User' } } } }), pr()],
+        runs: [run({ id: 1 }), run({ id: 2, path: '.github/workflows/pr_signal.yml' }), run({ id: 3, actor: { login: 'Eve', type: 'User' } })],
+        compareImpl: async () => ({ data: { files: [{ filename: 'sdks/python/foo.py' }] } }),
+      }),
+      context: CONTEXT, core: makeCore(), reviewersPath, nowMs: NOW_MS,
+    });
+    assert.deepEqual(res, { approved: [1], skipped: [3] });
+
+    for (const files of [[{ filename: '.github/workflows/x.yml' }], [{ filename: '.asf.yaml' }], Array(300).fill({ filename: 'a.py' })]) {
+      const blocked = await approvePrSignal.approveTrustedRuns({
+        github: makeApproveGithub({ approvedIds: [], pulls: [pr()], runs: [run({ id: 9 })], compareImpl: async () => ({ data: { files } }) }),
+        context: CONTEXT, core: makeCore(), reviewersPath, nowMs: NOW_MS,
+      });
+      assert.deepEqual(blocked, { approved: [], skipped: [9] });
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

@@ -17,8 +17,9 @@
 # external fork PRs so downstream workflow_run automation (LabelPrs, pr-bot,
 # Gemini code review) can execute without waiting for manual approval.
 #
-# Safety: Only approves .github/workflows/pr_signal.yml runs (never test/CI
-# workflows) and verifies the fork PR has not modified .github/workflows/pr_signal.yml.
+# Safety: Approves unmodified .github/workflows/pr_signal.yml runs, plus pending
+# CI runs on ready-for-review fork PRs targeting master from trustedContributors
+# in .github/REVIEWERS.yml when no protected workflow/action/config path changed.
 
 name: Approve PR Signal
 
@@ -48,6 +49,7 @@ jobs:
         with:
           ref: master
           sparse-checkout: |
+            .github/REVIEWERS.yml
             .github/workflows/pr_signal.yml
             .test-infra/actions/*
           sparse-checkout-cone-mode: false
@@ -61,3 +63,4 @@ jobs:
             const path = require('path');
             const approvePrSignal = require(path.resolve('.test-infra/actions/approve_pr_signal.js'));
             await approvePrSignal({ github, context, core });
+            await approvePrSignal.approveTrustedRuns({ github, context, core });

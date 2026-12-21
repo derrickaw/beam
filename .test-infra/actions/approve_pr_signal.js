@@ -299,9 +299,89 @@ async function approvePrSignal({
   return { approved, skipped };
 }
 
+function readTrustedContributors(reviewersPath) {
+  const lines = fs.readFileSync(reviewersPath, 'utf8').split(/\r?\n/);
+  const start = lines.findIndex((l) => /^trustedContributors:[ \t]*(?:#.*)?$/.test(l));
+  const users = new Set();
+  for (let i = start + 1; start !== -1 && i < lines.length && !/^\S/.test(lines[i]); i++) {
+    const m = lines[i].match(/^[ \t]+-[ \t]+['"]?([A-Za-z0-9-]+)['"]?[ \t]*(?:#.*)?$/);
+    if (m) users.add(m[1].toLowerCase());
+  }
+  return users;
+}
+
+const PROTECTED_PREFIXES = ['.github/workflows/', '.github/actions/', '.test-infra/actions/'];
+const PROTECTED_FILES = new Set(['.asf.yaml', '.github/REVIEWERS.yml']);
+const isProtected = (p) =>
+  Boolean(p) && (PROTECTED_FILES.has(p) || PROTECTED_PREFIXES.some((pre) => p.startsWith(pre)));
+const isTrustedUser = (u, trusted) =>
+  u?.type === 'User' && typeof u.login === 'string' && trusted.has(u.login.toLowerCase());
+
+async function approveTrustedRuns({
+  github, context, core,
+  reviewersPath = path.resolve('.github/REVIEWERS.yml'),
+  nowMs = Date.now(), lookbackDays = DEFAULT_LOOKBACK_DAYS,
+}) {
+  const trusted = readTrustedContributors(reviewersPath);
+  if (trusted.size === 0) return { approved: [], skipped: [] };
+
+  const { owner, repo } = context.repo;
+  const cutoff = new Date(nowMs - lookbackDays * 86400_000).toISOString().replace(/\.\d{3}Z$/, 'Z');
+  const pulls = await github.paginate(github.rest.pulls.list, { owner, repo, state: 'open', base: 'master', per_page: 100 });
+  const approved = [];
+  const skipped = [];
+
+  for (const pr of pulls) {
+    const sha = pr.head?.sha;
+    const headRepo = pr.head?.repo?.full_name;
+    if (
+      pr.draft || pr.base?.ref !== 'master' || !SHA_RE.test(sha || '') ||
+      !headRepo || headRepo === `${owner}/${repo}` || !pr.head?.ref ||
+      !isTrustedUser(pr.user, trusted) || !isTrustedUser(pr.head.repo.owner, trusted)
+    ) continue;
+
+    const runs = await github.paginate(github.rest.actions.listWorkflowRunsForRepo, {
+      owner, repo, event: 'pull_request', status: 'action_required', head_sha: sha, created: `>=${cutoff}`, per_page: 100,
+    });
+    const pending = runs.filter(
+      (r) => r.event === 'pull_request' && r.conclusion === 'action_required' &&
+        r.head_sha === sha && r.path?.startsWith('.github/workflows/') && r.path !== SIGNAL_WORKFLOW_PATH &&
+        r.head_repository?.full_name === headRepo && r.head_branch === pr.head.ref
+    );
+    const toApprove = pending.filter((r) => isTrustedUser(r.actor, trusted) && isTrustedUser(r.triggering_actor, trusted));
+    skipped.push(...pending.filter((r) => !toApprove.includes(r)).map((r) => r.id));
+    if (toApprove.length === 0) continue;
+
+    let files;
+    try {
+      const { data } = await github.rest.repos.compareCommitsWithBasehead({ owner, repo, basehead: `master...${sha}` });
+      files = data?.files;
+    } catch (err) {
+      core.warning(`Skipping PR #${pr.number} (${sha}): compare failed: ${err.message}`);
+    }
+    if (!Array.isArray(files) || files.length >= 300 || files.some((f) => isProtected(f.filename) || isProtected(f.previous_filename))) {
+      core.warning(`Skipping PR #${pr.number} (${sha}): modifies protected path or diff unavailable/truncated`);
+      skipped.push(...toApprove.map((r) => r.id));
+      continue;
+    }
+    for (const r of toApprove) {
+      try {
+        await github.rest.actions.approveWorkflowRun({ owner, repo, run_id: r.id });
+        approved.push(r.id);
+      } catch (err) {
+        skipped.push(r.id);
+        core.warning(`Failed to approve run ${r.id}: ${err.message}`);
+      }
+    }
+  }
+  return { approved, skipped };
+}
+
 approvePrSignal.SIGNAL_WORKFLOW_PATH = SIGNAL_WORKFLOW_PATH;
 approvePrSignal.DEFAULT_LOOKBACK_DAYS = DEFAULT_LOOKBACK_DAYS;
 approvePrSignal.fetchSignalFile = fetchSignalFile;
 approvePrSignal.isSignalWorkflowUnmodified = isSignalWorkflowUnmodified;
+approvePrSignal.readTrustedContributors = readTrustedContributors;
+approvePrSignal.approveTrustedRuns = approveTrustedRuns;
 
 module.exports = approvePrSignal;
